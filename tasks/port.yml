@@ -1,0 +1,213 @@
+---
+# Allow one TCP port only from specific sources, on all supported backends.
+# Include with tasks_from: port and set:
+# - wit_firewall_rule_name:        label used in rule comments (required)
+# - wit_firewall_rule_port:        tcp port (required)
+# - wit_firewall_rule_sources:     allowed source IPs/CIDRs (required)
+# - wit_firewall_rule_destination: local IP for INPUT rules
+#                                  (default: wit_firewall_destination)
+# Honors wit_firewall_manage / wit_firewall_backend from role defaults or
+# include vars. For docker-published ports the backend rules are mirrored
+# into DOCKER-USER (and INPUT for docker-proxy) when using ufw, since ufw
+# alone does not cover the FORWARD path.
+- name: "Firewall | Apply port rule: {{ wit_firewall_rule_name }}"
+  when: wit_firewall_manage | bool
+  block:
+    - name: "Firewall | Set short facts for port rules"
+      ansible.builtin.set_fact:
+        _fw_name: "{{ wit_firewall_rule_name }}"
+        _fw_port: "{{ wit_firewall_rule_port }}"
+        _fw_dest: >-
+          {{ wit_firewall_rule_destination
+             | default(wit_firewall_destination, true) }}
+
+    # DOCKER-USER must match the ORIGINAL published address too —
+    # --ctorigdstport alone also catches container egress to foreign
+    # hosts on the same port (e.g. a container cloning an external
+    # SSH service).
+    - name: "Firewall | Set original-destination match for {{ _fw_name }}"
+      ansible.builtin.set_fact:
+        _fw_origdst: >-
+          {{ ('--ctorigdst ' ~ _fw_dest)
+             if (_fw_dest | default('') | length > 0) else '' }}
+
+    - name: "Firewall | Validate allowed sources for {{ _fw_name }}"
+      ansible.builtin.assert:
+        that:
+          - wit_firewall_rule_sources is defined
+          - wit_firewall_rule_sources | length > 0
+          - (wit_firewall_rule_sources | select('ansible.utils.ip') | list) | length == (wit_firewall_rule_sources | length)
+        fail_msg: >-
+          wit_firewall_rule_sources must be a non-empty list when
+          wit_firewall_manage is enabled
+
+    - name: "Firewall | Allow port via iptables for sources: {{ _fw_name }}"
+      ansible.builtin.iptables:
+        chain: INPUT
+        protocol: tcp
+        destination_port: "{{ _fw_port }}"
+        source: "{{ source }}"
+        jump: ACCEPT
+        state: present
+        wait: 10
+        comment: "wit.firewall {{ _fw_name }} allow {{ source }}"
+      loop: "{{ wit_firewall_rule_sources }}"
+      loop_control:
+        loop_var: source
+      when: wit_firewall_backend | lower == 'iptables'
+
+    - name: "Firewall | Allow port via firewalld for sources: {{ _fw_name }}"
+      ansible.posix.firewalld:
+        rich_rule: >-
+          rule family=ipv4 source address={{ source }}
+          port protocol=tcp port={{ _fw_port }} accept
+        permanent: true
+        immediate: true
+        state: enabled
+      loop: "{{ wit_firewall_rule_sources }}"
+      loop_control:
+        loop_var: source
+      when: wit_firewall_backend | lower == 'firewalld'
+
+    - name: "Firewall | Allow port via UFW for sources: {{ _fw_name }}"
+      community.general.ufw:
+        rule: allow
+        port: "{{ _fw_port }}"
+        proto: tcp
+        from_ip: "{{ source }}"
+      loop: "{{ wit_firewall_rule_sources }}"
+      loop_control:
+        loop_var: source
+      when: wit_firewall_backend | lower == 'ufw'
+
+    - name: "Firewall | Deny port via UFW for other sources: {{ _fw_name }}"
+      community.general.ufw:
+        rule: deny
+        port: "{{ _fw_port }}"
+        proto: tcp
+      when: wit_firewall_backend | lower == 'ufw'
+
+    # Docker-published ports traverse FORWARD, not INPUT. Enforce source
+    # filtering in DOCKER-USER (needed for ufw and plain iptables alike).
+    # DNAT in nat/PREROUTING rewrites the destination port to the container
+    # port before FORWARD runs, so match the ORIGINAL published port via
+    # conntrack (--ctorigdstport), not dpt.
+    - name: "Docker FW | Check DOCKER-USER allow rule: {{ _fw_name }}"
+      ansible.builtin.command: >-
+        iptables -t filter -C DOCKER-USER -p tcp -m conntrack
+        --ctstate NEW --ctorigdstport {{ _fw_port }} {{ _fw_origdst }}
+        -s {{ source }} -j ACCEPT
+        -m comment --comment "wit.firewall {{ _fw_name }} allow {{ source }}"
+      register: _fw_docker_allow_check
+      changed_when: false
+      failed_when: false
+      loop: "{{ wit_firewall_rule_sources }}"
+      loop_control:
+        loop_var: source
+      when: wit_firewall_backend | lower in ['ufw', 'iptables']
+
+    - name: "Docker FW | Allow in DOCKER-USER from sources: {{ _fw_name }}"
+      ansible.builtin.command: >-
+        iptables -t filter -I DOCKER-USER 1 -p tcp -m conntrack
+        --ctstate NEW --ctorigdstport {{ _fw_port }} {{ _fw_origdst }}
+        -s {{ item.0 }} -j ACCEPT
+        -m comment --comment "wit.firewall {{ _fw_name }} allow {{ item.0 }}"
+      loop: "{{ wit_firewall_rule_sources | zip(_fw_docker_allow_check.results | default([])) }}"
+      loop_control:
+        label: "{{ item.0 }}"
+      when:
+        - wit_firewall_backend | lower in ['ufw', 'iptables']
+        - item.1.rc != 0
+
+    - name: "Docker FW | Check DOCKER-USER drop rule: {{ _fw_name }}"
+      ansible.builtin.command: >-
+        iptables -t filter -C DOCKER-USER -p tcp -m conntrack
+        --ctstate NEW --ctorigdstport {{ _fw_port }} {{ _fw_origdst }}
+        -j REJECT --reject-with tcp-reset
+        -m comment --comment "wit.firewall {{ _fw_name }} drop others"
+      register: _fw_docker_drop_check
+      changed_when: false
+      failed_when: false
+      when: wit_firewall_backend | lower in ['ufw', 'iptables']
+
+    - name: "Docker FW | Drop other sources in DOCKER-USER: {{ _fw_name }}"
+      ansible.builtin.command: >-
+        iptables -t filter -A DOCKER-USER -p tcp -m conntrack
+        --ctstate NEW --ctorigdstport {{ _fw_port }} {{ _fw_origdst }}
+        -j REJECT --reject-with tcp-reset
+        -m comment --comment "wit.firewall {{ _fw_name }} drop others"
+      when:
+        - wit_firewall_backend | lower in ['ufw', 'iptables']
+        - _fw_docker_drop_check.rc != 0
+
+    # Some systems use docker-proxy, which accepts on INPUT. Ensure INPUT
+    # is also filtered when using UFW.
+    - name: "Host FW | Remove old REJECT rule on INPUT: {{ _fw_name }}"
+      ansible.builtin.iptables:
+        chain: INPUT
+        table: filter
+        protocol: tcp
+        destination: "{{ _fw_dest }}"
+        destination_port: "{{ _fw_port }}"
+        jump: REJECT
+        reject_with: tcp-reset
+        state: absent
+        wait: 10
+      when: wit_firewall_backend | lower == 'ufw'
+
+    - name: "Host FW | Allow on INPUT from sources (ufw): {{ _fw_name }}"
+      ansible.builtin.iptables:
+        chain: INPUT
+        table: filter
+        protocol: tcp
+        destination: "{{ _fw_dest }}"
+        source: "{{ source }}"
+        destination_port: "{{ _fw_port }}"
+        jump: ACCEPT
+        state: present
+        action: insert
+        rule_num: 1
+        wait: 10
+        comment: "wit.firewall {{ _fw_name }} allow {{ source }}"
+      loop: "{{ wit_firewall_rule_sources }}"
+      loop_control:
+        loop_var: source
+      when: wit_firewall_backend | lower == 'ufw'
+
+    - name: "Host FW | Drop other sources on INPUT (ufw): {{ _fw_name }}"
+      ansible.builtin.iptables:
+        chain: INPUT
+        table: filter
+        protocol: tcp
+        destination: "{{ _fw_dest }}"
+        destination_port: "{{ _fw_port }}"
+        jump: REJECT
+        reject_with: tcp-reset
+        state: present
+        action: append
+        wait: 10
+        comment: "wit.firewall {{ _fw_name }} drop others"
+      when: wit_firewall_backend | lower == 'ufw'
+
+    - name: "Persist FW | Ensure iptables-persistent (Debian/Ubuntu)"
+      ansible.builtin.apt:
+        name:
+          - iptables-persistent
+          - netfilter-persistent
+        state: present
+        update_cache: true
+      when:
+        - wit_firewall_backend | lower in ['ufw', 'iptables']
+        - ansible_facts['os_family'] == 'Debian'
+
+    - name: "Persist FW | Save iptables rules to /etc/iptables/rules.v4/v6"
+      ansible.builtin.shell: |
+        iptables-save > /etc/iptables/rules.v4
+        ip6tables-save > /etc/iptables/rules.v6
+        systemctl enable --now netfilter-persistent >/dev/null 2>&1 || true
+      args:
+        executable: /bin/bash
+      changed_when: false
+      when:
+        - wit_firewall_backend | lower in ['ufw', 'iptables']
+        - ansible_facts['os_family'] == 'Debian'

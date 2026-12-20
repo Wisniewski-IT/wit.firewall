@@ -1,0 +1,20 @@
+---
+# wit.firewall | host firewall management
+# backend: iptables | firewalld | ufw
+wit_firewall_manage: "no"
+wit_firewall_backend: "{{ firewall_backend | default('iptables') }}"
+wit_firewall_install_backend: "yes"
+
+# default sources for rules that don't set their own `sources`
+wit_firewall_allowed_sources: []
+
+# destination IP for INPUT rules (published docker ports are bound to a
+# specific IP so rules can match it; omit = match all local addresses)
+wit_firewall_destination: "{{ hostip | default(omit) }}"
+
+# port rules applied by tasks/main.yml, each item:
+#   name:        rule label used in iptables comments (required)
+#   port:        tcp port to open (required)
+#   sources:     list of allowed source IPs/CIDRs (required)
+#   destination: local IP to match on INPUT (default: wit_firewall_destination)
+wit_firewall_rules: []

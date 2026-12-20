@@ -1,0 +1,20 @@
+---
+galaxy_info:
+  author: Manfred Wisniewski
+  description: host firewall configuration (iptables, firewalld, ufw)
+  company: WIT Solutions
+  license: MIT
+
+  role_name: firewall
+  namespace: wit
+
+  min_ansible_version: "2.1"
+
+  platforms:
+    - name: Ubuntu
+      versions:
+        - all
+
+  galaxy_tags: []
+
+dependencies: []

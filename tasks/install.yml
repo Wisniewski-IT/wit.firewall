@@ -1,0 +1,24 @@
+---
+# Install the configured firewall backend.
+- name: "Install | Install ufw firewall"
+  ansible.builtin.apt:
+    name: ufw
+    state: present
+    update_cache: true
+  when:
+    - wit_firewall_install_backend | bool
+    - wit_firewall_backend | lower == 'ufw'
+    - ansible_facts['os_family'] == 'Debian'
+
+- name: "Install | Install iptables persistence"
+  ansible.builtin.apt:
+    name:
+      - iptables
+      - iptables-persistent
+      - netfilter-persistent
+    state: present
+    update_cache: true
+  when:
+    - wit_firewall_install_backend | bool
+    - wit_firewall_backend | lower == 'iptables'
+    - ansible_facts['os_family'] == 'Debian'

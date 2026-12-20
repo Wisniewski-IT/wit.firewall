@@ -1,0 +1,20 @@
+---
+# tasks file for wit.firewall
+# installs the configured backend and applies wit_firewall_rules
+
+- name: Install firewall backend
+  ansible.builtin.import_tasks: install.yml
+
+- name: Apply configured port rules
+  ansible.builtin.include_tasks: port.yml
+  vars:
+    wit_firewall_rule_name: "{{ rule.name }}"
+    wit_firewall_rule_port: "{{ rule.port }}"
+    wit_firewall_rule_sources: >-
+      {{ rule.sources | default(wit_firewall_allowed_sources) }}
+    wit_firewall_rule_destination: "{{ rule.destination | default('') }}"
+  loop: "{{ wit_firewall_rules }}"
+  loop_control:
+    loop_var: rule
+    label: "{{ rule.name }}:{{ rule.port }}"
+  when: wit_firewall_manage | bool
