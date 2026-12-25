@@ -19,11 +19,14 @@
         _fw_name: "{{ wit_firewall_rule_name }}"
         _fw_port: "{{ wit_firewall_rule_port }}"
         _fw_proto: "{{ wit_firewall_rule_protocol | default('tcp') }}"
-        _fw_reject: >-
-          {{ 'tcp-reset' if _fw_proto == 'tcp' else 'icmp-port-unreachable' }}
         _fw_dest: >-
           {{ wit_firewall_rule_destination
              | default(wit_firewall_destination, true) }}
+
+    - name: "Firewall | Set reject target for {{ _fw_name }}"
+      ansible.builtin.set_fact:
+        _fw_reject: >-
+          {{ 'tcp-reset' if _fw_proto == 'tcp' else 'icmp-port-unreachable' }}
 
     # DOCKER-USER must match the ORIGINAL published address too —
     # --ctorigdstport alone also catches container egress to foreign
@@ -97,6 +100,13 @@
     # DNAT in nat/PREROUTING rewrites the destination port to the container
     # port before FORWARD runs, so match the ORIGINAL published port via
     # conntrack (--ctorigdstport), not dpt.
+    - name: "Docker FW | Check DOCKER-USER chain exists: {{ _fw_name }}"
+      ansible.builtin.command: iptables -t filter -L DOCKER-USER -n
+      register: _fw_docker_user_chain
+      changed_when: false
+      failed_when: false
+      when: wit_firewall_backend | lower in ['ufw', 'iptables']
+
     - name: "Docker FW | Check DOCKER-USER allow rule: {{ _fw_name }}"
       ansible.builtin.command: >-
         iptables -t filter -C DOCKER-USER -p {{ _fw_proto }} -m conntrack
@@ -109,7 +119,9 @@
       loop: "{{ wit_firewall_rule_sources }}"
       loop_control:
         loop_var: source
-      when: wit_firewall_backend | lower in ['ufw', 'iptables']
+      when:
+        - wit_firewall_backend | lower in ['ufw', 'iptables']
+        - _fw_docker_user_chain.rc == 0
 
     - name: "Docker FW | Allow in DOCKER-USER from sources: {{ _fw_name }}"
       ansible.builtin.command: >-
@@ -122,6 +134,7 @@
         label: "{{ item.0 }}"
       when:
         - wit_firewall_backend | lower in ['ufw', 'iptables']
+        - _fw_docker_user_chain.rc == 0
         - item.1.rc != 0
 
     - name: "Docker FW | Check DOCKER-USER drop rule: {{ _fw_name }}"
@@ -133,7 +146,9 @@
       register: _fw_docker_drop_check
       changed_when: false
       failed_when: false
-      when: wit_firewall_backend | lower in ['ufw', 'iptables']
+      when:
+        - wit_firewall_backend | lower in ['ufw', 'iptables']
+        - _fw_docker_user_chain.rc == 0
 
     - name: "Docker FW | Drop other sources in DOCKER-USER: {{ _fw_name }}"
       ansible.builtin.command: >-
@@ -143,6 +158,7 @@
         -m comment --comment "wit.firewall {{ _fw_name }} drop others"
       when:
         - wit_firewall_backend | lower in ['ufw', 'iptables']
+        - _fw_docker_user_chain.rc == 0
         - _fw_docker_drop_check.rc != 0
 
     # Some systems use docker-proxy, which accepts on INPUT. Ensure INPUT
