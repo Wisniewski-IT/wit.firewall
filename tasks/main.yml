@@ -10,6 +10,7 @@
   vars:
     wit_firewall_rule_name: "{{ rule.name }}"
     wit_firewall_rule_port: "{{ rule.port }}"
+    wit_firewall_rule_protocol: "{{ rule.protocol | default('tcp') }}"
     wit_firewall_rule_sources: >-
       {{ rule.sources | default(wit_firewall_allowed_sources) }}
     wit_firewall_rule_destination: "{{ rule.destination | default('') }}"

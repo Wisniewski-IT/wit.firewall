@@ -3,6 +3,7 @@
 # Include with tasks_from: port and set:
 # - wit_firewall_rule_name:        label used in rule comments (required)
 # - wit_firewall_rule_port:        tcp port (required)
+# - wit_firewall_rule_protocol:    tcp | udp (default: tcp)
 # - wit_firewall_rule_sources:     allowed source IPs/CIDRs (required)
 # - wit_firewall_rule_destination: local IP for INPUT rules
 #                                  (default: wit_firewall_destination)
@@ -17,6 +18,9 @@
       ansible.builtin.set_fact:
         _fw_name: "{{ wit_firewall_rule_name }}"
         _fw_port: "{{ wit_firewall_rule_port }}"
+        _fw_proto: "{{ wit_firewall_rule_protocol | default('tcp') }}"
+        _fw_reject: >-
+          {{ 'tcp-reset' if _fw_proto == 'tcp' else 'icmp-port-unreachable' }}
         _fw_dest: >-
           {{ wit_firewall_rule_destination
              | default(wit_firewall_destination, true) }}
@@ -37,6 +41,7 @@
           - wit_firewall_rule_sources is defined
           - wit_firewall_rule_sources | length > 0
           - (wit_firewall_rule_sources | select('ansible.utils.ip') | list) | length == (wit_firewall_rule_sources | length)
+          - _fw_proto in ['tcp', 'udp']
         fail_msg: >-
           wit_firewall_rule_sources must be a non-empty list when
           wit_firewall_manage is enabled
@@ -44,7 +49,7 @@
     - name: "Firewall | Allow port via iptables for sources: {{ _fw_name }}"
       ansible.builtin.iptables:
         chain: INPUT
-        protocol: tcp
+        protocol: "{{ _fw_proto }}"
         destination_port: "{{ _fw_port }}"
         source: "{{ source }}"
         jump: ACCEPT
@@ -60,7 +65,7 @@
       ansible.posix.firewalld:
         rich_rule: >-
           rule family=ipv4 source address={{ source }}
-          port protocol=tcp port={{ _fw_port }} accept
+          port protocol={{ _fw_proto }} port={{ _fw_port }} accept
         permanent: true
         immediate: true
         state: enabled
@@ -73,7 +78,7 @@
       community.general.ufw:
         rule: allow
         port: "{{ _fw_port }}"
-        proto: tcp
+        proto: "{{ _fw_proto }}"
         from_ip: "{{ source }}"
       loop: "{{ wit_firewall_rule_sources }}"
       loop_control:
@@ -84,7 +89,7 @@
       community.general.ufw:
         rule: deny
         port: "{{ _fw_port }}"
-        proto: tcp
+        proto: "{{ _fw_proto }}"
       when: wit_firewall_backend | lower == 'ufw'
 
     # Docker-published ports traverse FORWARD, not INPUT. Enforce source
@@ -94,7 +99,7 @@
     # conntrack (--ctorigdstport), not dpt.
     - name: "Docker FW | Check DOCKER-USER allow rule: {{ _fw_name }}"
       ansible.builtin.command: >-
-        iptables -t filter -C DOCKER-USER -p tcp -m conntrack
+        iptables -t filter -C DOCKER-USER -p {{ _fw_proto }} -m conntrack
         --ctstate NEW --ctorigdstport {{ _fw_port }} {{ _fw_origdst }}
         -s {{ source }} -j ACCEPT
         -m comment --comment "wit.firewall {{ _fw_name }} allow {{ source }}"
@@ -108,7 +113,7 @@
 
     - name: "Docker FW | Allow in DOCKER-USER from sources: {{ _fw_name }}"
       ansible.builtin.command: >-
-        iptables -t filter -I DOCKER-USER 1 -p tcp -m conntrack
+        iptables -t filter -I DOCKER-USER 1 -p {{ _fw_proto }} -m conntrack
         --ctstate NEW --ctorigdstport {{ _fw_port }} {{ _fw_origdst }}
         -s {{ item.0 }} -j ACCEPT
         -m comment --comment "wit.firewall {{ _fw_name }} allow {{ item.0 }}"
@@ -121,9 +126,9 @@
 
     - name: "Docker FW | Check DOCKER-USER drop rule: {{ _fw_name }}"
       ansible.builtin.command: >-
-        iptables -t filter -C DOCKER-USER -p tcp -m conntrack
+        iptables -t filter -C DOCKER-USER -p {{ _fw_proto }} -m conntrack
         --ctstate NEW --ctorigdstport {{ _fw_port }} {{ _fw_origdst }}
-        -j REJECT --reject-with tcp-reset
+        -j REJECT --reject-with {{ _fw_reject }}
         -m comment --comment "wit.firewall {{ _fw_name }} drop others"
       register: _fw_docker_drop_check
       changed_when: false
@@ -132,9 +137,9 @@
 
     - name: "Docker FW | Drop other sources in DOCKER-USER: {{ _fw_name }}"
       ansible.builtin.command: >-
-        iptables -t filter -A DOCKER-USER -p tcp -m conntrack
+        iptables -t filter -A DOCKER-USER -p {{ _fw_proto }} -m conntrack
         --ctstate NEW --ctorigdstport {{ _fw_port }} {{ _fw_origdst }}
-        -j REJECT --reject-with tcp-reset
+        -j REJECT --reject-with {{ _fw_reject }}
         -m comment --comment "wit.firewall {{ _fw_name }} drop others"
       when:
         - wit_firewall_backend | lower in ['ufw', 'iptables']
@@ -146,11 +151,11 @@
       ansible.builtin.iptables:
         chain: INPUT
         table: filter
-        protocol: tcp
+        protocol: "{{ _fw_proto }}"
         destination: "{{ _fw_dest }}"
         destination_port: "{{ _fw_port }}"
         jump: REJECT
-        reject_with: tcp-reset
+        reject_with: "{{ _fw_reject }}"
         state: absent
         wait: 10
       when: wit_firewall_backend | lower == 'ufw'
@@ -159,7 +164,7 @@
       ansible.builtin.iptables:
         chain: INPUT
         table: filter
-        protocol: tcp
+        protocol: "{{ _fw_proto }}"
         destination: "{{ _fw_dest }}"
         source: "{{ source }}"
         destination_port: "{{ _fw_port }}"
@@ -178,11 +183,11 @@
       ansible.builtin.iptables:
         chain: INPUT
         table: filter
-        protocol: tcp
+        protocol: "{{ _fw_proto }}"
         destination: "{{ _fw_dest }}"
         destination_port: "{{ _fw_port }}"
         jump: REJECT
-        reject_with: tcp-reset
+        reject_with: "{{ _fw_reject }}"
         state: present
         action: append
         wait: 10
